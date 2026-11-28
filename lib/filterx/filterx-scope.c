@@ -439,7 +439,7 @@ typedef struct _FilterXScopeDupCollector
   GArray *snapshots;
   FilterXScopeValueSnapshotFunc snapshot_value;
   gpointer user_data;
-  /* the ancestors only: the nearest scope holding a variable wins */
+  /* the handles seen so far, the own scope included */
   GHashTable *already_found;
 } FilterXScopeDupCollector;
 
@@ -449,6 +449,14 @@ _variable_needs_dup(FilterXScope *self, FilterXVariable *variable, FilterXScopeD
 {
   if (!variable->variable_type)
     return FALSE;
+
+  /* The nearest scope where the slot is in use wins, like in a live lookup
+   * (_search_and_pull_from_parent_scopes()), even if the variable there is
+   * unset, stale or left out of the snapshot: it hides the ones further up. */
+  if (g_hash_table_contains(collector->already_found, GSIZE_TO_POINTER(variable->handle)))
+    return FALSE;
+  g_hash_table_add(collector->already_found, GSIZE_TO_POINTER(variable->handle));
+
   /* NOTE: we validate against @self */
   if (!_validate_variable(self, variable))
     return FALSE;
@@ -461,13 +469,6 @@ _variable_needs_dup(FilterXScope *self, FilterXVariable *variable, FilterXScopeD
     }
   if (!variable->value)
     return FALSE;
-  if (collector->already_found)
-    {
-      /* a variable left out below still hides the ones further up */
-      if (g_hash_table_contains(collector->already_found, GSIZE_TO_POINTER(variable->handle)))
-        return FALSE;
-      g_hash_table_add(collector->already_found, GSIZE_TO_POINTER(variable->handle));
-    }
   if (declared_only && !filterx_variable_is_declared(variable))
     return FALSE;
   return TRUE;
@@ -558,12 +559,14 @@ filterx_scope_dup(FilterXScope *self, FilterXScopeValueSnapshotFunc snapshot_val
    * bumping the generation of) the original */
   LogPathOptions path_options = LOG_PATH_OPTIONS_INIT_NOACK;
   LogMessage *msg = self->msg ? log_msg_clone_cow(self->msg, &path_options) : NULL;
+  GHashTable *already_found = g_hash_table_new(g_direct_hash, g_direct_equal);
 
   FilterXScopeDupCollector own_collector =
   {
     .snapshots = g_array_new(FALSE, FALSE, sizeof(FilterXScopeVariableSnapshot)),
     .snapshot_value = snapshot_value,
     .user_data = user_data,
+    .already_found = already_found,
   };
   _collect_scope_variables_for_dup(self, self, &own_collector, FALSE);
 
@@ -575,11 +578,10 @@ filterx_scope_dup(FilterXScope *self, FilterXScopeValueSnapshotFunc snapshot_val
         .snapshots = g_array_new(FALSE, FALSE, sizeof(FilterXScopeVariableSnapshot)),
         .snapshot_value = snapshot_value,
         .user_data = user_data,
-        .already_found = g_hash_table_new(g_direct_hash, g_direct_equal),
+        .already_found = already_found,
       };
       for (FilterXScope *scope = self->parent_scope; scope; scope = scope->parent_scope)
         _collect_scope_variables_for_dup(self, scope, &ancestor_collector, TRUE);
-      g_hash_table_destroy(ancestor_collector.already_found);
 
       if (ancestor_collector.snapshots->len > 0)
         {
@@ -593,6 +595,7 @@ filterx_scope_dup(FilterXScope *self, FilterXScopeValueSnapshotFunc snapshot_val
   FilterXScope *new_scope = _dup_scope_from_snapshots(ancestor_scope, msg, own_layout, own_collector.snapshots);
   g_array_free(own_collector.snapshots, TRUE);
 
+  g_hash_table_destroy(already_found);
   if (msg)
     log_msg_unref(msg);
 
