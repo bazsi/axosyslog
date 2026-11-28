@@ -652,7 +652,7 @@ Test(filterx_retain, snapshot_does_not_borrow_the_environment)
 {
   cr_assert_not_null(filterx_eval_get_context()->env);
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
   cr_assert_null(dup->env);
 
   filterx_eval_context_free_dup(dup);
@@ -672,7 +672,7 @@ Test(filterx_retain, snapshot_copies_allocator_allocated_variable_values)
   filterx_scope_set_variable(scope, v, &value, TRUE);
   filterx_object_unref(value);
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
   cr_assert_not_null(dup);
 
   /* drop the live scope (and with it the allocator-resident original) while
@@ -733,7 +733,7 @@ Test(filterx_retain, snapshot_copies_a_heap_container_and_shares_an_immutable_he
   filterx_scope_set_variable(scope, v, &str, TRUE);
 
   guint32 str_refs = str->ref_cnt;
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   FilterXObject *ddict = filterx_variable_borrow_value(filterx_scope_lookup_variable(dup->scope, handles[0], 0));
   cr_assert_neq(ddict, dict, "the snapshot shares a heap xref with the live evaluation");
@@ -767,7 +767,7 @@ Test(filterx_retain, snapshot_copies_a_message_backed_variable_value)
   filterx_object_unref(value);
   cr_assert(filterx_variable_borrow_value(v)->is_nvtable_backed, "a variable keeps a message backed value as it is");
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   FilterXObject *dvalue = filterx_variable_borrow_value(filterx_scope_lookup_variable(dup->scope, handle, 0));
   _assert_decoupled(dvalue, "snapshot");
@@ -827,7 +827,7 @@ Test(filterx_retain, snapshot_pins_stashed_objects_instead_of_copying_them)
   filterx_scope_set_variable(scope, v, &items, TRUE);
   filterx_object_unref(items);
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   FilterXObject *dtree = filterx_variable_borrow_value(filterx_scope_lookup_variable(dup->scope, tree_handle, 0));
   FilterXObject *ditems = filterx_variable_borrow_value(filterx_scope_lookup_variable(dup->scope, items_handle, 1));
@@ -863,11 +863,11 @@ Test(filterx_retain, snapshot_takes_a_reference_to_the_stash_of_the_configuratio
   FilterXEvalContext eval_context;
   FilterXEvalContext *dup = NULL;
 
-  FILTERX_EVAL_BEGIN_CONTEXT(eval_context, NULL, &config_stash, msg, NULL)
+  FILTERX_EVAL_BEGIN_CONTEXT(eval_context, NULL, msg, NULL)
   {
     cr_assert_eq(g_atomic_counter_get(&config_stash->ref_cnt), 1);
 
-    dup = filterx_eval_context_dup(&eval_context);
+    dup = filterx_eval_context_dup(&eval_context, config_stash);
     cr_assert_eq(g_atomic_counter_get(&config_stash->ref_cnt), 2);
   }
   FILTERX_EVAL_END_CONTEXT(eval_context);
@@ -879,6 +879,53 @@ Test(filterx_retain, snapshot_takes_a_reference_to_the_stash_of_the_configuratio
 
   log_msg_unref(msg);
   filterx_stashed_object_unref(config_stash);
+}
+
+/* A snapshot taken from a resumed snapshot keeps the stash of the
+ * configuration too, even if the caller passes none: the first snapshot
+ * has it among its stashes. */
+Test(filterx_retain, snapshot_of_a_snapshot_keeps_the_stash_of_the_configuration)
+{
+  FilterXStashedObject *config_stash = filterx_stashed_env_new();
+  FilterXEvalContext *standing_context = filterx_eval_get_context();
+
+  FilterXEvalContext *dup = filterx_eval_context_dup(standing_context, config_stash);
+  filterx_eval_set_context(dup);
+  FilterXEvalContext *dup_of_dup = filterx_eval_context_dup(dup, NULL);
+  filterx_eval_set_context(standing_context);
+  cr_assert_eq(g_atomic_counter_get(&config_stash->ref_cnt), 3);
+
+  filterx_eval_context_free_dup(dup);
+  cr_assert_eq(g_atomic_counter_get(&config_stash->ref_cnt), 2);
+  filterx_eval_context_free_dup(dup_of_dup);
+  cr_assert_eq(g_atomic_counter_get(&config_stash->ref_cnt), 1);
+
+  filterx_stashed_object_unref(config_stash);
+}
+
+/* After a reload, an evaluation resumed from a snapshot runs under the new
+ * configuration: a snapshot it takes keeps that configuration alive, along
+ * with the old one the first snapshot keeps. */
+Test(filterx_retain, snapshot_of_a_resumed_snapshot_keeps_the_new_configuration)
+{
+  FilterXStashedObject *old_config_stash = filterx_stashed_env_new();
+  FilterXStashedObject *new_config_stash = filterx_stashed_env_new();
+  FilterXEvalContext *standing_context = filterx_eval_get_context();
+
+  FilterXEvalContext *dup = filterx_eval_context_dup(standing_context, old_config_stash);
+  filterx_eval_set_context(dup);
+  FilterXEvalContext *dup_of_dup = filterx_eval_context_dup(dup, new_config_stash);
+  filterx_eval_set_context(standing_context);
+  cr_assert_eq(g_atomic_counter_get(&new_config_stash->ref_cnt), 2);
+  cr_assert_eq(g_atomic_counter_get(&old_config_stash->ref_cnt), 3);
+
+  filterx_eval_context_free_dup(dup);
+  filterx_eval_context_free_dup(dup_of_dup);
+  cr_assert_eq(g_atomic_counter_get(&new_config_stash->ref_cnt), 1);
+  cr_assert_eq(g_atomic_counter_get(&old_config_stash->ref_cnt), 1);
+
+  filterx_stashed_object_unref(new_config_stash);
+  filterx_stashed_object_unref(old_config_stash);
 }
 
 typedef struct
@@ -903,8 +950,6 @@ _snapshot_a_config_literal(ConfigLiteralSnapshot *self)
   FilterXScope *scope = filterx_scope_new(NULL, self->layout);
   set_libtest_filterx_scope(scope);
 
-  /* the evaluation runs under this configuration */
-  filterx_eval_get_context()->config_stash = &config_stash;
   _enable_allocator();
 
   /* an assignment leaves an xref of the evaluation around the frozen value */
@@ -913,9 +958,9 @@ _snapshot_a_config_literal(ConfigLiteralSnapshot *self)
   filterx_scope_set_variable(scope, v, &value, TRUE);
   filterx_object_unref(value);
 
-  self->dup = filterx_eval_context_dup(filterx_eval_get_context());
+  /* the evaluation runs under this configuration */
+  self->dup = filterx_eval_context_dup(filterx_eval_get_context(), config_stash);
 
-  filterx_eval_get_context()->config_stash = NULL;
   set_libtest_filterx_scope(filterx_scope_new(NULL, NULL));
   _release_allocator_memory();
   g_ptr_array_set_size(filterx_eval_get_context()->weak_refs, 0);
@@ -1025,7 +1070,7 @@ Test(filterx_retain, snapshot_syncs_a_whiteout_into_its_message)
   NVHandle nv_handle = filterx_variable_get_nv_handle(v);
   LogMessageValueType type;
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   /* log_msg_is_value_set() stays TRUE for an unset entry, so look at the
    * value.  The scope is synced before the snapshot is taken, so the unset
@@ -1061,7 +1106,7 @@ Test(filterx_retain, snapshot_syncs_the_whiteout_of_an_earlier_block_into_its_me
   FilterXScopeVariableLayout *layout = filterx_scope_variable_layout_new_from_handles(NULL, 0);
   set_libtest_filterx_scope(filterx_scope_new(earlier_scope, layout));
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   NVHandle nv_handle = filterx_variable_get_nv_handle(v);
   LogMessageValueType type;
@@ -1100,7 +1145,7 @@ Test(filterx_retain, snapshot_leaves_message_tied_variables_in_its_message)
   filterx_scope_set_variable(scope, v, &new_value, TRUE);
   filterx_object_unref(new_value);
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   /* the scope is synced before the snapshot is taken: the assignment is in
    * both messages, and the snapshot carries neither variable */
@@ -1144,7 +1189,7 @@ Test(filterx_retain, snapshot_syncs_an_assignment_of_an_earlier_block_into_its_m
   FilterXScopeVariableLayout *layout = filterx_scope_variable_layout_new_from_handles(NULL, 0);
   set_libtest_filterx_scope(filterx_scope_new(earlier_scope, layout));
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   cr_assert_str_eq(log_msg_get_value_by_name(dup->scope->msg, "snapearlier", NULL), "assigned-in-an-earlier-block");
   cr_assert_str_eq(log_msg_get_value_by_name(msg, "snapearlier", NULL), "assigned-in-an-earlier-block");
@@ -1187,7 +1232,7 @@ Test(filterx_retain, snapshot_syncs_an_in_place_mutation_of_a_message_tied_value
 
   _mutate_json_field_in_place(scope, handle);
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   cr_assert_str_eq(log_msg_get_value_by_name(dup->scope->msg, "snapdirty", NULL), "{\"a\":1,\"b\":2}");
 
@@ -1211,7 +1256,7 @@ Test(filterx_retain, snapshot_syncs_an_in_place_mutation_of_an_earlier_block)
   FilterXScopeVariableLayout *layout = filterx_scope_variable_layout_new_from_handles(NULL, 0);
   set_libtest_filterx_scope(filterx_scope_new(earlier_scope, layout));
 
-  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context());
+  FilterXEvalContext *dup = filterx_eval_context_dup(filterx_eval_get_context(), NULL);
 
   cr_assert_str_eq(log_msg_get_value_by_name(dup->scope->msg, "snapdirty2", NULL), "{\"a\":1,\"b\":2}");
 
