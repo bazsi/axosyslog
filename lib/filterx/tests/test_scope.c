@@ -271,7 +271,7 @@ Test(filterx_scope, test_scope_dup_flattens_parent_chain_into_an_independent_cop
   cr_assert(state.floating_seen);
   _assert_dup_message_value(dup, msg_tied_handle, "true");
 
-  filterx_scope_free_dup(dup);
+  filterx_scope_free(dup);
 }
 
 Test(filterx_scope, test_scope_dup_of_an_unsynced_message_tied_variable_is_a_caller_bug, .signal = SIGABRT)
@@ -382,7 +382,7 @@ Test(filterx_scope, test_scope_dup_splits_into_own_and_flattened_ancestor_scopes
   cr_assert(state.declared_seen);
   _assert_dup_message_value(dup, msg_tied_handle, "true");
 
-  filterx_scope_free_dup(dup);
+  filterx_scope_free(dup);
 }
 
 static void
@@ -420,7 +420,7 @@ Test(filterx_scope, test_scope_dup_does_not_bring_back_a_variable_unset_in_its_o
   v = filterx_scope_lookup_variable(dup, handle, 0);
   cr_assert(v == NULL || v->value == NULL, "the duplicate brought back a variable unset in its own scope");
 
-  filterx_scope_free_dup(dup);
+  filterx_scope_free(dup);
   filterx_scope_free(child);
   filterx_scope_free(parent);
   filterx_scope_variable_layout_free(l);
@@ -462,7 +462,7 @@ Test(filterx_scope, test_scope_dup_takes_a_variable_from_the_nearest_ancestor)
   cr_assert_not_null(v);
   assert_object_str_equals(v->value, "near");
 
-  filterx_scope_free_dup(dup);
+  filterx_scope_free(dup);
 }
 
 static void
