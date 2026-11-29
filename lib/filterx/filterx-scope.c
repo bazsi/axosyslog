@@ -36,8 +36,7 @@ static gboolean
 _search_variable(FilterXScope *self, FilterXVariableHandle handle, FilterXVariable **v_slot, gint *v_index)
 {
   gint l, h, m;
-  /* a scope without a layout has no variables: the search ends right away */
-  FilterXVariableHandle *handles = self->layout ? self->layout->handles : NULL;
+  FilterXVariableHandle *handles = self->layout->handles;
   FilterXVariable *variables = self->variables;
   gint num_variables = (gint) self->variables_size;
 
@@ -452,6 +451,9 @@ _is_hidden_by_a_nearer_scope(FilterXScope *self, FilterXScope *scope, FilterXVar
 
   for (FilterXScope *nearer = self; nearer != scope; nearer = nearer->parent_scope)
     {
+      /* no slots, e.g. no layout: nothing to hide */
+      if (!nearer->variables_size)
+        continue;
       if (_search_variable(nearer, handle, &v, &v_index))
         return TRUE;
     }
