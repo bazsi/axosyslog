@@ -161,7 +161,9 @@ def _create_config(config, port_allocator, cluster_manager, indexer_ports, pass4
 
 def _read_lines(file_destination):
     path = file_destination.get_path()
-    return path.read_text().splitlines() if path.exists() else []
+    lines = path.read_text().splitlines() if path.exists() else []
+    # the splunk-s2s source also emits the forwarder info of the S2S handshake
+    return [line for line in lines if line.startswith("message ")]
 
 
 def _targets(indexer_ports):
@@ -209,4 +211,5 @@ def test_splunk_indexer_discovery_wrong_secret(config, syslog_ng, port_allocator
 
     assert cluster_manager.wait_for_requests(1)
     assert not cluster_manager.requests[0]["valid"]
-    assert syslog_ng.wait_for_message_in_console_log("call not properly authenticated")
+    # the first poll happens while the destination initializes
+    assert syslog_ng.is_message_in_console_log("call not properly authenticated")
