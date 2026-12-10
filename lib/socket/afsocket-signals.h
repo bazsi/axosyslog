@@ -41,7 +41,37 @@ typedef struct _AFSocketSetupSocketSignalData
   gboolean failure;
 } AFSocketSetupSocketSignalData;
 
+/*
+ * Emitted by inet destinations before each connection attempt of each of
+ * their connections, to let a plugin choose the server to connect to (e.g.
+ * from a dynamically discovered list).  The slot sets hostname (a newly allocated string,
+ * ownership passes to the emitter) and optionally port (0 means the
+ * configured port).  If hostname stays NULL, the configured server is used.
+ */
+typedef struct _AFSocketSelectDestinationSignalData
+{
+  /* input */
+  gint connection_index;
+  gint num_connections;
+  /* whether the destination connects using TLS */
+  gboolean tls_enabled;
+
+  /* output */
+  gchar *hostname;
+  gint port;
+} AFSocketSelectDestinationSignalData;
+
+/* Emitted when a connection attempt fails or an established connection is lost. */
+typedef struct _AFSocketConnectionFailedSignalData
+{
+  gint connection_index;
+} AFSocketConnectionFailedSignalData;
+
 #define signal_afsocket_setup_socket SIGNAL(afsocket, setup_socket, AFSocketSetupSocketSignalData *)
+
+#define signal_afsocket_select_destination SIGNAL(afsocket, select_destination, AFSocketSelectDestinationSignalData *)
+
+#define signal_afsocket_connection_failed SIGNAL(afsocket, connection_failed, AFSocketConnectionFailedSignalData *)
 
 #define signal_afsocket_tls_certificate_validation SIGNAL(afsocket, tls_certificate_validation, AFSocketTLSCertificateValidationSignalData *)
 

@@ -65,6 +65,11 @@ struct _AFSocketDestConnection
 
   /* read by source threads, see afsocket_dd_queue() */
   gboolean currently_unreachable;
+
+  /* the server chosen for this connection through
+   * signal_afsocket_select_destination, NULL if the configured one is used */
+  gchar *selected_hostname;
+  gint selected_port;
 };
 
 struct _AFSocketDestDriver
