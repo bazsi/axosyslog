@@ -25,6 +25,7 @@
 #include "splunk-indexer-discovery-targets.h"
 #include "socket/afsocket-signals.h"
 #include "persist-state.h"
+#include "apphook.h"
 #include "messages.h"
 
 #include <curl/curl.h>
@@ -431,6 +432,7 @@ _discovery_thread(gpointer s)
   SplunkIndexerDiscovery *self = (SplunkIndexerDiscovery *) s;
   gint64 poll_interval = DEFAULT_POLL_INTERVAL_MS;
 
+  app_thread_start();
   while (!g_atomic_int_get(&self->exit_requested))
     {
       poll_interval = _poll(self, poll_interval);
@@ -447,6 +449,7 @@ _discovery_thread(gpointer s)
         }
       g_mutex_unlock(&self->lock);
     }
+  app_thread_stop();
   return NULL;
 }
 
