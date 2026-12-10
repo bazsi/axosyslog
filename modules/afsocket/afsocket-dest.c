@@ -30,6 +30,7 @@
 #include "timeutils/misc.h"
 #include "hostname.h"
 #include "persist-state.h"
+#include "socket/afsocket-signals.h"
 #include "stats/stats-cluster-single.h"
 #include "stats/stats-cluster-key-builder.h"
 
@@ -248,6 +249,7 @@ _connection_free(AFSocketDestConnection *conn)
 {
   g_sockaddr_unref(conn->dest_addr);
   log_pipe_unref((LogPipe *) conn->writer);
+  g_free(conn->selected_hostname);
 }
 
 /* runs in the main thread, source threads read currently_unreachable */
@@ -318,6 +320,9 @@ afsocket_dd_start_reconnect_timer(AFSocketDestConnection *conn)
   iv_timer_register(&conn->reconnect_timer);
 
   _connection_set_unreachable(conn, TRUE);
+
+  AFSocketConnectionFailedSignalData signal_data = { .connection_index = conn->index };
+  EMIT(self->super.super.signal_slot_connector, signal_afsocket_connection_failed, &signal_data);
 }
 
 static gboolean

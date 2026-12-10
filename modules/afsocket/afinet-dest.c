@@ -212,15 +212,24 @@ afinet_dd_set_tls_context(LogDriver *s, TLSContext *tls_context)
   transport_mapper_inet_set_tls_context((TransportMapperInet *) self->super.transport_mapper, tls_context);
 }
 
-void
-afinet_dd_setup_tls_verifier(AFInetDestDriver *self)
+static const gchar *
+_get_connection_hostname(const AFInetDestDriver *self, const AFSocketDestConnection *conn)
+{
+  if (conn->selected_hostname)
+    return conn->selected_hostname;
+
+  return _afinet_dd_get_hostname(self);
+}
+
+static void
+afinet_dd_setup_tls_verifier(AFInetDestDriver *self, AFSocketDestConnection *conn)
 {
   TransportMapperInet *transport_mapper_inet = (TransportMapperInet *) self->super.transport_mapper;
 
   AFInetDestDriverTLSVerifyData *verify_data;
   const gchar *server_name = tls_context_get_server_name(transport_mapper_inet->tls_context);
   if (!server_name)
-    server_name = _afinet_dd_get_hostname(self);
+    server_name = _get_connection_hostname(self, conn);
 
   verify_data = afinet_dd_tls_verify_data_new(transport_mapper_inet->tls_context, server_name,
                                               self->super.super.super.signal_slot_connector);
@@ -257,9 +266,6 @@ afinet_dd_fail_back_to_primary(gpointer s, gint fd, GSockAddr *saddr)
 {
   AFInetDestDriver *self = (AFInetDestDriver *) s;
 
-  if (_is_tls_used(self))
-    afinet_dd_setup_tls_verifier(self);
-
   /* failover() is only supported with a single connection */
   afsocket_dd_connected_with_fd(&self->super.connections[0], fd, saddr);
 }
@@ -293,6 +299,21 @@ _determine_port(const AFInetDestDriver *self)
 }
 
 static gboolean
+_has_selected_port(const AFSocketDestConnection *conn)
+{
+  return conn->selected_hostname && conn->selected_port > 0;
+}
+
+static gint
+_get_connection_port(const AFInetDestDriver *self, const AFSocketDestConnection *conn)
+{
+  if (_has_selected_port(conn))
+    return conn->selected_port;
+
+  return _determine_port(self);
+}
+
+static gboolean
 _setup_bind_addr(AFInetDestDriver *self)
 {
   g_sockaddr_unref(self->super.bind_addr);
@@ -323,10 +344,10 @@ _setup_dest_addr(AFInetDestDriver *self, AFSocketDestConnection *conn)
   conn->dest_addr = NULL;
 
   if (!resolve_hostname_to_sockaddr(&conn->dest_addr, self->super.transport_mapper->address_family,
-                                    _afinet_dd_get_hostname(self)))
+                                    _get_connection_hostname(self, conn)))
     return FALSE;
 
-  if (!self->dest_port)
+  if (!self->dest_port && !_has_selected_port(conn))
     {
       const gchar *port_change_warning = transport_mapper_inet_get_port_change_warning(self->super.transport_mapper);
 
@@ -337,9 +358,29 @@ _setup_dest_addr(AFInetDestDriver *self, AFSocketDestConnection *conn)
         }
     }
 
-  g_sockaddr_set_port(conn->dest_addr, _determine_port(self));
+  g_sockaddr_set_port(conn->dest_addr, _get_connection_port(self, conn));
 
   return TRUE;
+}
+
+/* let plugins (e.g. indexer discovery) choose the server of this connection */
+static void
+_select_destination(AFInetDestDriver *self, AFSocketDestConnection *conn)
+{
+  if (_already_connected_to_destination(conn))
+    return;
+
+  AFSocketSelectDestinationSignalData signal_data =
+  {
+    .connection_index = conn->index,
+    .num_connections = self->super.num_connections,
+    .tls_enabled = _is_tls_used(self),
+  };
+  EMIT(self->super.super.super.signal_slot_connector, signal_afsocket_select_destination, &signal_data);
+
+  g_free(conn->selected_hostname);
+  conn->selected_hostname = signal_data.hostname;
+  conn->selected_port = signal_data.port;
 }
 
 static gboolean
@@ -356,8 +397,7 @@ afinet_dd_setup_addresses(AFSocketDestDriver *s, AFSocketDestConnection *conn)
   if (_is_failover_used(self))
     afinet_dd_failover_next(self->failover);
 
-  if (_is_tls_used(self))
-    afinet_dd_setup_tls_verifier(self);
+  _select_destination(self, conn);
 
   if (!_setup_dest_addr(self, conn))
     return FALSE;
@@ -446,12 +486,18 @@ afinet_dd_init(LogPipe *s)
   return TRUE;
 }
 
-#if SYSLOG_NG_ENABLE_SPOOF_SOURCE
 static LogProtoClient *
 afinet_dd_construct_proto(AFSocketDestDriver *s, AFSocketDestConnection *conn, gint fd)
 {
   AFInetDestDriver *self = (AFInetDestDriver *) s;
 
+  /* The verifier is shared by the connections through the transport
+   * mapper, and they may connect to different servers: set it up for this
+   * one right before its transport stack is constructed. */
+  if (_is_tls_used(self))
+    afinet_dd_setup_tls_verifier(self, conn);
+
+#if SYSLOG_NG_ENABLE_SPOOF_SOURCE
   if (self->spoof_source && self->super.transport_mapper->sock_type == SOCK_DGRAM)
     {
       LogProtoClient *proto = log_proto_spoof_source_client_new(
@@ -471,10 +517,10 @@ afinet_dd_construct_proto(AFSocketDestDriver *s, AFSocketDestConnection *conn, g
           return proto;
         }
     }
+#endif
 
   return afsocket_dd_construct_proto_method(s, conn, fd);
 }
-#endif
 
 void
 afinet_dd_free(LogPipe *s)
@@ -562,7 +608,8 @@ afinet_dd_save_connection(AFSocketDestDriver *s, AFSocketDestConnection *conn)
 
   const gchar *transport = transport_mapper_get_transport(self->super.transport_mapper);
   const gchar *proto = transport_mapper_get_logproto(self->super.transport_mapper);
-  AFInetDestKeptAliveConnection *item = _kept_alive_connection_new(transport, proto, _afinet_dd_get_hostname(self),
+  AFInetDestKeptAliveConnection *item = _kept_alive_connection_new(transport, proto,
+                                        _get_connection_hostname(self, conn),
                                         conn->dest_addr, conn->writer);
 
   afsocket_dd_save_connection(&self->super, conn, &item->super);
@@ -582,8 +629,8 @@ afinet_dd_new_instance(TransportMapper *transport_mapper, gchar *hostname, const
   self->super.should_restore_connection = afinet_dd_should_restore_connection;
   self->super.restore_connection = afinet_dd_restore_connection;
   self->super.save_connection = afinet_dd_save_connection;
-#if SYSLOG_NG_ENABLE_SPOOF_SOURCE
   self->super.construct_proto = afinet_dd_construct_proto;
+#if SYSLOG_NG_ENABLE_SPOOF_SOURCE
   self->spoof_source_max_msglen = 1024;
 #endif
 
