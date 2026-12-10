@@ -1,1 +1,2 @@
 usr/lib/syslog-ng/*/libsplunk-s2s.so
+usr/lib/syslog-ng/*/libsplunk-indexer-discovery.so

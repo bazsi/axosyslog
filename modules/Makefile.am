@@ -48,6 +48,7 @@ include modules/riemann/Makefile.am
 include modules/afsnmp/Makefile.am
 include modules/secure-logging/Makefile.am
 include modules/splunk-s2s/Makefile.am
+include modules/splunk-indexer-discovery/Makefile.am
 include modules/stardate/Makefile.am
 include modules/syslogformat/Makefile.am
 include modules/systemd-journal/Makefile.am
@@ -78,6 +79,7 @@ SYSLOG_NG_MODULES	=	\
 	mod-mqtt mod-regexp-parser mod-rate-limit-filter mod-metrics-probe \
 	mod-darwinosl \
 	mod-grpc mod-cloud-auth mod-arrow-flight mod-splunk-s2s \
+	mod-splunk-indexer-discovery \
 	mod-altp-proto \
 	mod-lumberjack-proto
 
@@ -98,6 +100,7 @@ modules_test_subdirs	=	\
 	modules_regexp-parser modules_rate-limit-filter modules_metrics-probe \
 	modules_altp-proto \
 	modules_splunk_s2s \
+	modules_splunk_indexer_discovery \
 	modules_lumberjack-proto
 
 EXTRA_DIST += modules/CMakeLists.txt

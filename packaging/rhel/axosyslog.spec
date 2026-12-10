@@ -297,7 +297,8 @@ Group: Development/Libraries
 Requires: %{name}%{?_isa} = %{version}-%{release}
 
 %description splunk-s2s
-This module supports the Splunk S2S source/destination drivers.
+This module supports the Splunk S2S source/destination drivers and Splunk
+indexer discovery.
 
 %package slog
 Summary: $(slog) support for %{name}
@@ -644,6 +645,7 @@ fi
 
 %files splunk-s2s
 %{_libdir}/syslog-ng/libsplunk-s2s.so
+%{_libdir}/syslog-ng/libsplunk-indexer-discovery.so
 
 %files slog
 %{_libdir}/syslog-ng/libsecure-logging.so

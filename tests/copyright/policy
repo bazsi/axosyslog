@@ -206,6 +206,7 @@ modules/affile/stdout\.[ch]
 modules/afsocket/socket-options-unix\.[ch]$
 modules/altp-proto
 modules/splunk-s2s
+modules/splunk-indexer-discovery
 modules/lumberjack-proto
 modules/arrow-flight/arrow-flight-(grammar|parser|plugin|dest|worker|metrics)\.(c|h|cpp|hpp|ym)$
 modules/basicfuncs/vp-funcs\.[ch]$
