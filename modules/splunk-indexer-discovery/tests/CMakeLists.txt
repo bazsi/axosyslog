@@ -1,0 +1,2 @@
+add_unit_test(CRITERION TARGET test_splunk_indexer_discovery_protocol DEPENDS splunk-indexer-discovery-core)
+add_unit_test(CRITERION TARGET test_splunk_indexer_discovery_targets DEPENDS splunk-indexer-discovery-core)
