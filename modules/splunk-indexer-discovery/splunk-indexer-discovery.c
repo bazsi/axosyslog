@@ -40,6 +40,8 @@
 #define MIN_POLL_INTERVAL_MS 1000
 /* a target is avoided for this long after a connection to it failed */
 #define TARGET_FAILURE_TIMEOUT_MS 60000
+/* forwarders move to another indexer every 30 seconds (autoLBFrequency) */
+#define DEFAULT_ROTATE_INTERVAL 30
 #define MAX_REPLY_SIZE (1024 * 1024)
 
 struct _SplunkIndexerDiscovery
@@ -543,6 +545,14 @@ _slot_connection_failed(SplunkIndexerDiscovery *self, AFSocketConnectionFailedSi
   g_mutex_unlock(&self->lock);
 }
 
+/* the connections are moved between the indexers over time, as forwarders do */
+static void
+_slot_dest_defaults(SplunkIndexerDiscovery *self, AFSocketDestDefaultsSignalData *data)
+{
+  if (data->rotate_interval < 0)
+    data->rotate_interval = DEFAULT_ROTATE_INTERVAL;
+}
+
 /* LogDriverPlugin */
 
 static gboolean
@@ -648,6 +658,7 @@ _attach(LogDriverPlugin *s, LogDriver *driver)
   SignalSlotConnector *ssc = driver->signal_slot_connector;
   CONNECT(ssc, signal_afsocket_select_destination, _slot_select_destination, self);
   CONNECT(ssc, signal_afsocket_connection_failed, _slot_connection_failed, self);
+  CONNECT(ssc, signal_afsocket_dest_defaults, _slot_dest_defaults, self);
 
   _start_thread(self);
   return TRUE;
@@ -663,6 +674,7 @@ _detach(LogDriverPlugin *s, LogDriver *driver)
   SignalSlotConnector *ssc = driver->signal_slot_connector;
   DISCONNECT(ssc, signal_afsocket_select_destination, _slot_select_destination, self);
   DISCONNECT(ssc, signal_afsocket_connection_failed, _slot_connection_failed, self);
+  DISCONNECT(ssc, signal_afsocket_dest_defaults, _slot_dest_defaults, self);
 }
 
 static void
