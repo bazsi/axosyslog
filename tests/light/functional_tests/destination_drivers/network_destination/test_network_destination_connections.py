@@ -196,3 +196,41 @@ def test_connections_are_kept_alive_across_reloads(config, syslog_ng, listener):
 
     # no new connections were opened
     assert len(listener.lines) == 3
+
+
+def _numbers_in_connection_order(listener):
+    # the connections are listed in the order they were accepted
+    return [int(line.rsplit(" ", 1)[1]) for lines in listener.lines_per_connection() for line in lines]
+
+
+def test_connection_is_rotated_after_rotate_volume(config, syslog_ng, listener):
+    _create_config(config, listener, NUM_MESSAGES, rotate_volume=2000)
+
+    syslog_ng.start(config)
+    assert listener.read_until(NUM_MESSAGES)
+
+    # roughly 20 messages fit in 2000 bytes
+    assert len(listener.lines_per_connection()) >= 5
+
+    # the old connection is drained before the new one is opened, so the
+    # messages arrive exactly once, in their original order
+    assert _numbers_in_connection_order(listener) == list(range(NUM_MESSAGES))
+    assert not syslog_ng.is_message_in_console_log("Messages were not acknowledged in time")
+
+
+def test_connection_is_rotated_after_rotate_interval(config, syslog_ng, listener):
+    generator_source = config.create_example_msg_generator_source(
+        num=NUM_MESSAGES, freq=0.01, template=config.stringify("message $(iterate $(+ $_ 1) 0)"),
+    )
+    network_destination = config.create_network_destination(
+        ip="127.0.0.1", port=listener.listener.getsockname()[1], transport="tcp", rotate_interval=1,
+    )
+    config.create_logpath(statements=[generator_source, network_destination])
+
+    syslog_ng.start(config)
+    assert listener.read_until(NUM_MESSAGES, timeout=3 * TIMEOUT)
+
+    # the messages are generated in about 3 seconds
+    assert len(listener.lines_per_connection()) >= 2
+    assert _numbers_in_connection_order(listener) == list(range(NUM_MESSAGES))
+    assert not syslog_ng.is_message_in_console_log("Messages were not acknowledged in time")

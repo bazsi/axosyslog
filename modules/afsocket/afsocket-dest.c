@@ -233,6 +233,7 @@ afsocket_dd_stats_instance(AFSocketDestDriver *self)
 /* AFSocketDestConnection */
 
 static void _afsocket_dd_connection_in_progress(AFSocketDestConnection *conn);
+static void _rotate_timer_elapsed(AFSocketDestConnection *conn);
 
 static void
 _connection_init_instance(AFSocketDestConnection *conn, AFSocketDestDriver *owner, gint index)
@@ -248,6 +249,10 @@ _connection_init_instance(AFSocketDestConnection *conn, AFSocketDestDriver *owne
   IV_TIMER_INIT(&conn->reconnect_timer);
   conn->reconnect_timer.cookie = conn;
   conn->reconnect_timer.handler = (void (*)(void *)) afsocket_dd_reconnect;
+
+  IV_TIMER_INIT(&conn->rotate_timer);
+  conn->rotate_timer.cookie = conn;
+  conn->rotate_timer.handler = (void (*)(void *)) _rotate_timer_elapsed;
 }
 
 static void
@@ -283,6 +288,43 @@ _connection_is_reachable(gint index, gpointer user_data)
 }
 
 static void
+_stop_rotate_timer(AFSocketDestConnection *conn)
+{
+  if (iv_timer_registered(&conn->rotate_timer))
+    iv_timer_unregister(&conn->rotate_timer);
+}
+
+/* the connections are rotated at slightly different times, so that they
+ * do not reconnect all at once */
+static void
+_start_rotate_timer(AFSocketDestConnection *conn)
+{
+  AFSocketDestDriver *self = conn->owner;
+
+  main_loop_assert_main_thread();
+  _stop_rotate_timer(conn);
+
+  if (self->rotate_interval <= 0)
+    return;
+
+  gdouble jitter = g_random_double_range(0.8, 1.2);
+  iv_validate_now();
+  conn->rotate_timer.expires = iv_now;
+  timespec_add_msec(&conn->rotate_timer.expires, (glong) (self->rotate_interval * 1000L * jitter));
+  iv_timer_register(&conn->rotate_timer);
+}
+
+static void
+_rotate_timer_elapsed(AFSocketDestConnection *conn)
+{
+  if (!log_writer_opened(conn->writer))
+    return;
+
+  /* NC_DRAINED arrives once the messages written so far are acknowledged */
+  log_writer_drain(conn->writer);
+}
+
+static void
 afsocket_dd_start_watches(AFSocketDestConnection *conn)
 {
   main_loop_assert_main_thread();
@@ -308,6 +350,7 @@ afsocket_dd_stop_watches(AFSocketDestConnection *conn)
     }
   if (iv_timer_registered(&conn->reconnect_timer))
     iv_timer_unregister(&conn->reconnect_timer);
+  _stop_rotate_timer(conn);
 }
 
 static void
@@ -317,6 +360,7 @@ afsocket_dd_start_reconnect_timer(AFSocketDestConnection *conn)
 
   main_loop_assert_main_thread();
 
+  _stop_rotate_timer(conn);
   if (iv_timer_registered(&conn->reconnect_timer))
     iv_timer_unregister(&conn->reconnect_timer);
   iv_validate_now();
@@ -386,6 +430,7 @@ afsocket_dd_connected(AFSocketDestConnection *conn)
 
   log_proto_client_restart_with_state(proto, cfg->state, afsocket_dd_format_connections_name(conn));
   log_writer_reopen(conn->writer, proto);
+  _start_rotate_timer(conn);
   return TRUE;
 }
 
@@ -814,6 +859,9 @@ afsocket_dd_setup_writer(AFSocketDestConnection *conn)
   if (conn->index == 0)
     log_pipe_append(&self->super.super.super, (LogPipe *) conn->writer);
 
+  log_writer_set_drain_volume(conn->writer, self->rotate_volume);
+  log_writer_set_drain_timeout(conn->writer, self->rotate_drain_timeout * 1000);
+
   if (kept_alive_connection)
     {
       LogProtoClient *proto = log_writer_steal_proto(conn->writer);
@@ -822,6 +870,7 @@ afsocket_dd_setup_writer(AFSocketDestConnection *conn)
         {
           conn->fd = log_proto_client_get_fd(proto);
           log_writer_reopen(conn->writer, proto);
+          _start_rotate_timer(conn);
         }
     }
   conn->initialized = TRUE;
@@ -1019,6 +1068,32 @@ _lookup_connection_by_writer(AFSocketDestDriver *self, gpointer writer)
   return NULL;
 }
 
+/* the connection is drained: close it and connect again, the server is chosen afresh */
+static void
+_rotate_connection(AFSocketDestConnection *conn)
+{
+  AFSocketDestDriver *self = conn->owner;
+  gchar buf[MAX_SOCKADDR_STRING];
+  gint unacked = log_writer_get_unacked_count(conn->writer);
+
+  if (unacked > 0)
+    msg_warning("Messages were not acknowledged in time while rotating the connection, they are sent again",
+                evt_tag_int("fd", conn->fd),
+                evt_tag_str("server", g_sockaddr_format(conn->dest_addr, buf, sizeof(buf), GSA_FULL)),
+                evt_tag_int("unacknowledged", unacked),
+                evt_tag_int("rotate_drain_timeout", self->rotate_drain_timeout));
+
+  msg_verbose("Rotating connection",
+              evt_tag_int("fd", conn->fd),
+              evt_tag_str("server", g_sockaddr_format(conn->dest_addr, buf, sizeof(buf), GSA_FULL)),
+              evt_tag_int("connection", conn->index));
+
+  _stop_rotate_timer(conn);
+  log_writer_reopen(conn->writer, NULL);
+  conn->fd = -1;
+  afsocket_dd_reconnect(conn);
+}
+
 static void
 afsocket_dd_notify(LogPipe *s, gint notify_code, gpointer user_data)
 {
@@ -1046,6 +1121,14 @@ afsocket_dd_notify(LogPipe *s, gint notify_code, gpointer user_data)
                  evt_tag_str("server", g_sockaddr_format(conn->dest_addr, buf, sizeof(buf), GSA_FULL)),
                  evt_tag_int("time_reopen", self->writer_options.time_reopen));
       afsocket_dd_start_reconnect_timer(conn);
+      break;
+    }
+    case NC_DRAINED:
+    {
+      AFSocketDestConnection *conn = _lookup_connection_by_writer(self, user_data);
+
+      if (conn)
+        _rotate_connection(conn);
       break;
     }
     default:
@@ -1144,6 +1227,30 @@ afsocket_dd_set_batch_size(LogDriver *s, gint batch_size)
 }
 
 void
+afsocket_dd_set_rotate_interval(LogDriver *s, gint rotate_interval)
+{
+  AFSocketDestDriver *self = (AFSocketDestDriver *) s;
+
+  self->rotate_interval = rotate_interval;
+}
+
+void
+afsocket_dd_set_rotate_volume(LogDriver *s, gint64 rotate_volume)
+{
+  AFSocketDestDriver *self = (AFSocketDestDriver *) s;
+
+  self->rotate_volume = rotate_volume;
+}
+
+void
+afsocket_dd_set_rotate_drain_timeout(LogDriver *s, gint rotate_drain_timeout)
+{
+  AFSocketDestDriver *self = (AFSocketDestDriver *) s;
+
+  self->rotate_drain_timeout = rotate_drain_timeout;
+}
+
+void
 afsocket_dd_init_instance(AFSocketDestDriver *self,
                           SocketOptions *socket_options,
                           TransportMapper *transport_mapper,
@@ -1172,6 +1279,7 @@ afsocket_dd_init_instance(AFSocketDestDriver *self,
   self->driver_name = g_strdup(driver_name);
 
   self->num_connections = 1;
+  self->rotate_drain_timeout = 10;
   log_balancer_options_defaults(&self->balancer_options);
   /* the input of a thread is sent in batches to connections, in line with
    * the default of flush-lines() */

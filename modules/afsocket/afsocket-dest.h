@@ -62,6 +62,8 @@ struct _AFSocketDestConnection
   gboolean initialized;
   struct iv_fd connect_fd;
   struct iv_timer reconnect_timer;
+  /* rotate-interval(): drain the connection and reconnect, possibly to another server */
+  struct iv_timer rotate_timer;
 
   /* read by source threads, see afsocket_dd_queue() */
   gboolean currently_unreachable;
@@ -90,6 +92,13 @@ struct _AFSocketDestDriver
   gint num_connections;
   LogBalancerOptions balancer_options;
   LogBalancer *balancer;
+
+  /* connections are drained and reopened after rotate_interval seconds or
+   * rotate_volume bytes, so that they are spread between the servers over
+   * time, 0 disables them */
+  gint rotate_interval;
+  gint64 rotate_volume;
+  gint rotate_drain_timeout;
   /* number of connections currently unreachable */
   gint unreachable_connections;
 
@@ -151,6 +160,9 @@ void afsocket_dd_set_keep_alive(LogDriver *self, gint enable);
 void afsocket_dd_set_num_connections(LogDriver *self, gint num_connections);
 void afsocket_dd_set_partition_key_ref(LogDriver *self, LogTemplate *partition_key);
 void afsocket_dd_set_batch_size(LogDriver *self, gint batch_size);
+void afsocket_dd_set_rotate_interval(LogDriver *self, gint rotate_interval);
+void afsocket_dd_set_rotate_volume(LogDriver *self, gint64 rotate_volume);
+void afsocket_dd_set_rotate_drain_timeout(LogDriver *self, gint rotate_drain_timeout);
 void afsocket_dd_init_instance(AFSocketDestDriver *self, SocketOptions *socket_options,
                                TransportMapper *transport_mapper, const gchar *driver_name,
                                GlobalConfig *cfg);
