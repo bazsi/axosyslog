@@ -109,6 +109,30 @@ Test(splunk_indexer_discovery_targets, test_reconnect_rotates)
   cr_assert_str_eq(_select(0, 0), "a");
 }
 
+Test(splunk_indexer_discovery_targets, test_reconnects_of_a_single_connection_follow_the_weights)
+{
+  const gchar *selected[30];
+
+  /* rotating a single connection spreads its time in proportion to the
+   * disk space, it does not stick to the largest indexer */
+  _update(2, "big", (gint64) 2000, "small", (gint64) 1000);
+  for (gint i = 0; i < 30; i++)
+    selected[i] = _select(0, 0);
+
+  cr_assert_eq(_count(selected, 30, "big"), 20);
+  cr_assert_eq(_count(selected, 30, "small"), 10);
+}
+
+Test(splunk_indexer_discovery_targets, test_selections_are_interleaved)
+{
+  _update(2, "big", (gint64) 2000, "small", (gint64) 1000);
+
+  /* the smaller indexer is not left waiting until the bigger one had its share */
+  cr_assert_str_eq(_select(0, 0), "big");
+  cr_assert_str_eq(_select(0, 0), "small");
+  cr_assert_str_eq(_select(0, 0), "big");
+}
+
 Test(splunk_indexer_discovery_targets, test_weighted_by_disk_space)
 {
   const gchar *selected[6];
@@ -146,7 +170,7 @@ Test(splunk_indexer_discovery_targets, test_failed_target_is_avoided_for_a_while
   cr_assert_str_eq(_select(0, 1000), "b");
   cr_assert_str_eq(_select(0, 2000), "b");
 
-  /* after the timeout a is used again, it has no connections */
+  /* after the timeout a is used again, it is behind its share */
   cr_assert_str_eq(_select(0, 1000 + FAILURE_TIMEOUT), "a");
 }
 
@@ -161,16 +185,21 @@ Test(splunk_indexer_discovery_targets, test_all_failed_still_selects)
 
 Test(splunk_indexer_discovery_targets, test_update_keeps_failures_and_assignments)
 {
+  const gchar *selected[4];
+
   _update(2, "a", (gint64) 100, "b", (gint64) 100);
 
   cr_assert_str_eq(_select(0, 0), "a");
   cr_assert_str_eq(_select(1, 0), "b");
   splunk_indexer_targets_connection_failed(targets, 1, 0);
 
-  /* b is still failed, a still has connection 0, so c gets the new one */
+  /* b is still failed after the update, the new indexer c takes its share */
   _update(3, "a", (gint64) 100, "b", (gint64) 100, "c", (gint64) 100);
   cr_assert_eq(splunk_indexer_targets_count(targets), 3);
-  cr_assert_str_eq(_select(2, 1), "c");
+  for (gint i = 0; i < 4; i++)
+    selected[i] = _select(2, 1);
+  cr_assert_eq(_count(selected, 4, "a"), 2);
+  cr_assert_eq(_count(selected, 4, "c"), 2);
 
   /* a target that disappears is not selected anymore */
   _update(1, "c", (gint64) 100);

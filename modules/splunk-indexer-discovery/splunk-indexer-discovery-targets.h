@@ -30,9 +30,12 @@
  * destination to them.
  *
  * Connections are spread between the indexers in proportion to their
- * indexing disk space, each new connection goes to the indexer with the
- * fewest connections relative to its weight.  An indexer whose connection
- * failed is avoided for a while, unless all of them failed.
+ * indexing disk space, using smooth weighted round-robin: each selection
+ * goes to the indexer that is furthest behind its share of the
+ * selections so far.  As the connections are rotated periodically, this
+ * spreads both the connections and the time they spend on each indexer,
+ * even with a single connection.  An indexer whose connection failed is
+ * avoided for a while, unless all of them failed.
  *
  * Not thread safe, the caller serializes the calls.  Times are in
  * milliseconds, from any monotonic clock.

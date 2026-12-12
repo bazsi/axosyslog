@@ -26,8 +26,9 @@ typedef struct _TargetEntry
 {
   SplunkIndexerTarget *target;
   gdouble weight;
-  /* number of connections using this target */
-  gint connections;
+  /* smooth weighted round-robin: grows by weight on every selection,
+   * drops by the sum of the weights when the target is selected */
+  gdouble current_weight;
   gint64 failed_until;
 } TargetEntry;
 
@@ -38,8 +39,6 @@ struct _SplunkIndexerTargets
   GArray *entries;
   /* connection index -> SplunkIndexerTarget, the target the connection was assigned to */
   GHashTable *assignments;
-  /* rotates between equally good targets */
-  guint next_start;
 };
 
 static void
@@ -95,21 +94,6 @@ _calculate_weights(SplunkIndexerTargets *self)
     }
 }
 
-static void
-_count_connections(SplunkIndexerTargets *self)
-{
-  GHashTableIter iter;
-  gpointer value;
-
-  g_hash_table_iter_init(&iter, self->assignments);
-  while (g_hash_table_iter_next(&iter, NULL, &value))
-    {
-      TargetEntry *entry = _lookup_entry(self, (SplunkIndexerTarget *) value);
-      if (entry)
-        entry->connections++;
-    }
-}
-
 void
 splunk_indexer_targets_update(SplunkIndexerTargets *self, GPtrArray *targets)
 {
@@ -121,21 +105,21 @@ splunk_indexer_targets_update(SplunkIndexerTargets *self, GPtrArray *targets)
       const SplunkIndexerTarget *target = g_ptr_array_index(targets, i);
       TargetEntry entry = { .target = splunk_indexer_target_clone(target) };
 
-      /* keep avoiding the targets that failed recently */
+      /* keep avoiding the targets that failed recently, and keep their place in the rotation */
       TargetEntry *old_entry = _lookup_entry(self, target);
       if (old_entry)
-        entry.failed_until = old_entry->failed_until;
+        {
+          entry.failed_until = old_entry->failed_until;
+          entry.current_weight = old_entry->current_weight;
+        }
 
       g_array_append_val(entries, entry);
     }
 
   g_array_unref(self->entries);
   self->entries = entries;
-  if (self->next_start >= entries->len)
-    self->next_start = 0;
 
   _calculate_weights(self);
-  _count_connections(self);
 }
 
 gboolean
@@ -162,20 +146,10 @@ _has_available_entry(SplunkIndexerTargets *self, gint64 now)
   return FALSE;
 }
 
-static void
-_release_connection(SplunkIndexerTargets *self, gint connection_index)
-{
-  TargetEntry *entry = _lookup_assigned_entry(self, connection_index);
-
-  if (entry)
-    entry->connections--;
-  g_hash_table_remove(self->assignments, GINT_TO_POINTER(connection_index));
-}
-
 const SplunkIndexerTarget *
 splunk_indexer_targets_select(SplunkIndexerTargets *self, gint connection_index, gint64 now)
 {
-  _release_connection(self, connection_index);
+  g_hash_table_remove(self->assignments, GINT_TO_POINTER(connection_index));
 
   if (self->entries->len == 0)
     return NULL;
@@ -183,29 +157,22 @@ splunk_indexer_targets_select(SplunkIndexerTargets *self, gint connection_index,
   /* if all of them failed, it is still better to try one of them */
   gboolean skip_failed = _has_available_entry(self, now);
   TargetEntry *best = NULL;
-  guint best_index = 0;
-  gdouble best_load = 0;
+  gdouble total_weight = 0;
 
-  for (guint n = 0; n < self->entries->len; n++)
+  for (guint i = 0; i < self->entries->len; i++)
     {
-      guint i = (self->next_start + n) % self->entries->len;
       TargetEntry *entry = &g_array_index(self->entries, TargetEntry, i);
 
       if (skip_failed && entry->failed_until > now)
         continue;
 
-      /* the load of the target if this connection was added to it */
-      gdouble load = (entry->connections + 1) / entry->weight;
-      if (!best || load < best_load)
-        {
-          best = entry;
-          best_index = i;
-          best_load = load;
-        }
+      entry->current_weight += entry->weight;
+      total_weight += entry->weight;
+      if (!best || entry->current_weight > best->current_weight)
+        best = entry;
     }
 
-  self->next_start = (best_index + 1) % self->entries->len;
-  best->connections++;
+  best->current_weight -= total_weight;
   g_hash_table_insert(self->assignments, GINT_TO_POINTER(connection_index), splunk_indexer_target_clone(best->target));
   return best->target;
 }

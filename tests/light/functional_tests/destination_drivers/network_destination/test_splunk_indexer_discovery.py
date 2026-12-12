@@ -130,32 +130,35 @@ def cluster_manager_factory(port_allocator):
         manager.close()
 
 
-def _create_config(config, port_allocator, cluster_manager, indexer_ports, pass4symmkey):
-    generator = config.create_example_msg_generator_source(
-        num=NUM_MESSAGES, freq=0.0001, template=config.stringify("message $(iterate $(+ $_ 1) 0)"),
-    )
-    # the configured host is unused, the discovered indexers are connected to instead
-    s2s_destination = config.create_network_destination(
-        ip="127.0.0.1",
-        port=port_allocator(),
-        transport=config.stringify("splunk-s2s"),
-        template=config.stringify("$MSG"),
-        connections=2,
-        batch_size=10,
-        time_reopen=1,
-        splunk_indexer_discovery={
-            "url": config.stringify("http://127.0.0.1:%d/" % cluster_manager.server.server_address[1]),
-            "pass4symmkey": config.stringify(pass4symmkey),
-        },
-    )
-    config.create_logpath(statements=[generator, s2s_destination])
-
+def _create_config(config, port_allocator, cluster_manager, indexer_ports, pass4symmkey, num_messages=NUM_MESSAGES, **options):
+    # the indexers are set up first, so that they listen by the time the
+    # destination connects: a refused indexer is avoided for a minute
     file_destinations = []
     for index, port in enumerate(indexer_ports):
         s2s_source = config.create_splunk_s2s_source(port=port, flags="no-parse")
         file_destination = config.create_file_destination(file_name="indexer%d.log" % index, template=r'"${MESSAGE}\n"')
         config.create_logpath(statements=[s2s_source, file_destination])
         file_destinations.append(file_destination)
+
+    generator = config.create_example_msg_generator_source(
+        num=num_messages, freq=0.0001, template=config.stringify("message $(iterate $(+ $_ 1) 0)"),
+    )
+    destination_options = {"connections": 2, "batch_size": 10}
+    destination_options.update(options)
+    # the configured host is unused, the discovered indexers are connected to instead
+    s2s_destination = config.create_network_destination(
+        ip="127.0.0.1",
+        port=port_allocator(),
+        transport=config.stringify("splunk-s2s"),
+        template=config.stringify("$MSG"),
+        time_reopen=1,
+        splunk_indexer_discovery={
+            "url": config.stringify("http://127.0.0.1:%d/" % cluster_manager.server.server_address[1]),
+            "pass4symmkey": config.stringify(pass4symmkey),
+        },
+        **destination_options,
+    )
+    config.create_logpath(statements=[generator, s2s_destination])
     return file_destinations
 
 
@@ -166,11 +169,21 @@ def _read_lines(file_destination):
     return [line for line in lines if line.startswith("message ")]
 
 
-def _targets(indexer_ports):
+def _targets(indexer_ports, disk_spaces=None):
+    disk_spaces = disk_spaces or [999360233472] * len(indexer_ports)
     return [
-        {"hostport": "127.0.0.1:%d" % port, "ssl": False, "indexing_disk_space": 999360233472}
-        for port in indexer_ports
+        {"hostport": "127.0.0.1:%d" % port, "ssl": False, "indexing_disk_space": disk_space}
+        for port, disk_space in zip(indexer_ports, disk_spaces)
     ]
+
+
+def _wait_for_messages(file_destinations, num_messages, timeout=10):
+    deadline = time.monotonic() + timeout
+    received = [[] for _ in file_destinations]
+    while sum(len(lines) for lines in received) < num_messages and time.monotonic() < deadline:
+        time.sleep(0.2)
+        received = [_read_lines(file_destination) for file_destination in file_destinations]
+    return received
 
 
 def test_splunk_indexer_discovery(config, syslog_ng, port_allocator, cluster_manager_factory, indexer_ports):
@@ -180,11 +193,7 @@ def test_splunk_indexer_discovery(config, syslog_ng, port_allocator, cluster_man
     syslog_ng.start(config)
 
     # the two connections are spread between the two discovered indexers
-    deadline = time.monotonic() + 10
-    received = [[], []]
-    while sum(len(lines) for lines in received) < NUM_MESSAGES and time.monotonic() < deadline:
-        time.sleep(0.2)
-        received = [_read_lines(file_destination) for file_destination in file_destinations]
+    received = _wait_for_messages(file_destinations, NUM_MESSAGES)
 
     all_messages = sorted(int(line.rsplit(" ", 1)[1]) for lines in received for line in lines)
     assert all_messages == list(range(NUM_MESSAGES))
@@ -213,3 +222,26 @@ def test_splunk_indexer_discovery_wrong_secret(config, syslog_ng, port_allocator
     assert not cluster_manager.requests[0]["valid"]
     # the first poll happens while the destination initializes
     assert syslog_ng.is_message_in_console_log("call not properly authenticated")
+
+
+def test_splunk_indexer_discovery_rotation_follows_disk_space(config, syslog_ng, port_allocator, cluster_manager_factory, indexer_ports):
+    num_messages = 600
+    cluster_manager = cluster_manager_factory(SECRET, _targets(indexer_ports, [2000000000, 1000000000]))
+    # a single connection, moved to the next indexer after about 10 messages
+    file_destinations = _create_config(
+        config, port_allocator, cluster_manager, indexer_ports, SECRET, num_messages=num_messages,
+        connections=1, rotate_volume=110,
+    )
+
+    syslog_ng.start(config)
+    received = _wait_for_messages(file_destinations, num_messages, timeout=30)
+
+    # the indexers acknowledge what they received before the connection is
+    # moved, so every message arrives exactly once
+    all_messages = sorted(int(line.rsplit(" ", 1)[1]) for lines in received for line in lines)
+    assert all_messages == list(range(num_messages))
+    assert not syslog_ng.is_message_in_console_log("Messages were not acknowledged in time")
+
+    # the bigger indexer gets about twice as much
+    big, small = (len(lines) for lines in received)
+    assert 1.5 < big / small < 2.5, (big, small)
