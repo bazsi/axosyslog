@@ -61,6 +61,16 @@ typedef struct _AFSocketSelectDestinationSignalData
   gint port;
 } AFSocketSelectDestinationSignalData;
 
+/*
+ * Emitted at the initialization of destinations, to let plugins provide
+ * defaults for the options the configuration does not set.
+ */
+typedef struct _AFSocketDestDefaultsSignalData
+{
+  /* rotate-interval() in seconds, -1 if not set */
+  gint rotate_interval;
+} AFSocketDestDefaultsSignalData;
+
 /* Emitted when a connection attempt fails or an established connection is lost. */
 typedef struct _AFSocketConnectionFailedSignalData
 {
@@ -70,6 +80,8 @@ typedef struct _AFSocketConnectionFailedSignalData
 #define signal_afsocket_setup_socket SIGNAL(afsocket, setup_socket, AFSocketSetupSocketSignalData *)
 
 #define signal_afsocket_select_destination SIGNAL(afsocket, select_destination, AFSocketSelectDestinationSignalData *)
+
+#define signal_afsocket_dest_defaults SIGNAL(afsocket, dest_defaults, AFSocketDestDefaultsSignalData *)
 
 #define signal_afsocket_connection_failed SIGNAL(afsocket, connection_failed, AFSocketConnectionFailedSignalData *)
 

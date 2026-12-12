@@ -99,6 +99,8 @@ struct _AFSocketDestDriver
   gint rotate_interval;
   gint64 rotate_volume;
   gint rotate_drain_timeout;
+  /* rotate_interval, or the default a plugin chose if it is not set (-1) */
+  gint effective_rotate_interval;
   /* number of connections currently unreachable */
   gint unreachable_connections;
 

@@ -304,13 +304,13 @@ _start_rotate_timer(AFSocketDestConnection *conn)
   main_loop_assert_main_thread();
   _stop_rotate_timer(conn);
 
-  if (self->rotate_interval <= 0)
+  if (self->effective_rotate_interval <= 0)
     return;
 
   gdouble jitter = g_random_double_range(0.8, 1.2);
   iv_validate_now();
   conn->rotate_timer.expires = iv_now;
-  timespec_add_msec(&conn->rotate_timer.expires, (glong) (self->rotate_interval * 1000L * jitter));
+  timespec_add_msec(&conn->rotate_timer.expires, (glong) (self->effective_rotate_interval * 1000L * jitter));
   iv_timer_register(&conn->rotate_timer);
 }
 
@@ -975,6 +975,18 @@ _init_balancer(AFSocketDestDriver *self)
   return TRUE;
 }
 
+/* plugins (e.g. indexer discovery) may have a better default than ours */
+static void
+_setup_rotate_interval(AFSocketDestDriver *self)
+{
+  AFSocketDestDefaultsSignalData signal_data = { .rotate_interval = self->rotate_interval };
+
+  if (self->rotate_interval < 0)
+    EMIT(self->super.super.signal_slot_connector, signal_afsocket_dest_defaults, &signal_data);
+
+  self->effective_rotate_interval = MAX(signal_data.rotate_interval, 0);
+}
+
 gboolean
 afsocket_dd_init(LogPipe *s)
 {
@@ -987,6 +999,7 @@ afsocket_dd_init(LogPipe *s)
     }
 
   _init_connections(self);
+  _setup_rotate_interval(self);
 
   if (!_init_balancer(self))
     return FALSE;
@@ -1279,6 +1292,7 @@ afsocket_dd_init_instance(AFSocketDestDriver *self,
   self->driver_name = g_strdup(driver_name);
 
   self->num_connections = 1;
+  self->rotate_interval = -1;
   self->rotate_drain_timeout = 10;
   log_balancer_options_defaults(&self->balancer_options);
   /* the input of a thread is sent in batches to connections, in line with
