@@ -119,6 +119,19 @@ struct _LogWriter
   gint pollable_state;
   LogProtoClient *proto, *pending_proto;
   guint watches_running:1, suspended:1, waiting_for_throttle:1;
+
+  /* draining: no new messages are handed to the proto, see log_writer_drain() */
+  gint draining;
+  /* drain automatically once this many bytes were written to the proto, 0 if disabled */
+  gsize drain_volume;
+  gsize bytes_since_reopen;
+  /* report the drain as done after this long, even if acknowledgements are missing */
+  gint drain_timeout_msec;
+  struct iv_timer drain_timer;
+  gboolean drain_timed_out;
+  /* messages consumed by the proto and not acknowledged yet, the proto
+   * callbacks are serialized with the I/O job, so it needs no locking */
+  gint unacked;
   gboolean pending_proto_present;
   GCond pending_proto_cond;
   GMutex pending_proto_lock;
@@ -156,6 +169,10 @@ static void log_writer_stop_idle_timer(LogWriter *self);
 static void log_writer_update_watches(LogWriter *self);
 static void log_writer_suspend(LogWriter *self);
 static void log_writer_free_proto(LogWriter *self);
+static void log_writer_reset_drain(LogWriter *self);
+static gboolean log_writer_is_drained(LogWriter *self);
+static void log_writer_start_drain_timer(LogWriter *self);
+static void log_writer_drain_timeout(void *cookie);
 static void log_writer_set_proto(LogWriter *self, LogProtoClient *proto);
 static void log_writer_set_pending_proto(LogWriter *self, LogProtoClient *proto, gboolean present);
 
@@ -165,12 +182,14 @@ log_writer_msg_ack(gint num_msg_acked, gpointer user_data)
 {
   LogWriter *self = (LogWriter *)user_data;
   log_queue_ack_backlog(self->queue, num_msg_acked);
+  self->unacked = MAX(self->unacked - num_msg_acked, 0);
 }
 
 void
 log_writer_msg_rewind(LogWriter *self)
 {
   log_queue_rewind_backlog_all(self->queue);
+  self->unacked = 0;
 }
 
 static void
@@ -243,6 +262,7 @@ log_writer_work_finished(gpointer s, gpointer arg)
 
       g_mutex_lock(&self->pending_proto_lock);
       log_writer_free_proto(self);
+      log_writer_reset_drain(self);
 
       log_writer_set_proto(self, self->pending_proto);
       log_writer_set_pending_proto(self, NULL, FALSE);
@@ -272,6 +292,17 @@ log_writer_work_finished(gpointer s, gpointer arg)
 
   if ((self->super.flags & PIF_INITIALIZED) && self->proto)
     {
+      if (log_writer_is_drained(self))
+        {
+          /* the owner closes or replaces the proto, no need to poll it any more */
+          log_pipe_notify(self->control, NC_DRAINED, self);
+          return;
+        }
+
+      /* the drain may have been started by drain_volume in the I/O job */
+      if (g_atomic_int_get(&self->draining))
+        log_writer_start_drain_timer(self);
+
       /* reenable polling the source, but only if we're still initialized */
       log_writer_start_watches(self);
     }
@@ -470,8 +501,15 @@ log_writer_update_watches(LogWriter *self)
 
   /* NOTE: we either start the suspend_timer or enable the fd_watch. The two MUST not happen at the same time. */
 
-  if (log_proto_client_poll_prepare(self->proto, &cond, &idle_cond, &idle_timeout) ||
-      self->waiting_for_throttle ||
+  gboolean pending_output = log_proto_client_poll_prepare(self->proto, &cond, &idle_cond, &idle_timeout);
+
+  if (g_atomic_int_get(&self->draining))
+    {
+      /* only finish what the proto has: flush its buffer and wait for its acknowledgements */
+      log_writer_update_fd_callbacks(self, pending_output ? cond : idle_cond);
+    }
+  else if (pending_output ||
+           self->waiting_for_throttle ||
       log_queue_check_items(self->queue, &timeout_msec,
                             (LogQueuePushNotifyFunc) log_writer_schedule_update_watches, self, NULL))
     {
@@ -1182,10 +1220,21 @@ log_writer_update_message_stats(LogWriter *self, const LogMessage *msg, gsize ms
   stats_aggregator_add_data_point(self->metrics.message_latency, diff);
 }
 
+/* runs in the I/O job, after the proto consumed a message */
+static void
+log_writer_count_posted(LogWriter *self, gsize msg_len)
+{
+  self->bytes_since_reopen += msg_len;
+
+  if (self->drain_volume && self->bytes_since_reopen >= self->drain_volume)
+    g_atomic_int_set(&self->draining, TRUE);
+}
+
 static gboolean
 log_writer_write_message(LogWriter *self, LogMessage *msg, LogPathOptions *path_options, gboolean *write_error)
 {
   gboolean consumed = FALSE;
+  gboolean posted = FALSE;
 
   *write_error = FALSE;
 
@@ -1203,10 +1252,15 @@ log_writer_write_message(LogWriter *self, LogMessage *msg, LogPathOptions *path_
   if (self->line_buffer->len)
     {
       msg_len = self->line_buffer->len;
+
+      /* counted before posting, as the proto may acknowledge it right away */
+      self->unacked++;
       LogProtoStatus status = _record_io_error(self, log_proto_client_post(self->proto, msg,
                                                (const guchar *)self->line_buffer->str,
                                                self->line_buffer->len,
                                                &consumed));
+      if (!consumed || status == LPS_ERROR)
+        self->unacked = MAX(self->unacked - 1, 0);
 
       if (status == LPS_ERROR)
         {
@@ -1219,6 +1273,10 @@ log_writer_write_message(LogWriter *self, LogMessage *msg, LogPathOptions *path_
               *write_error = TRUE;
               consumed = FALSE;
             }
+        }
+      else
+        {
+          posted = consumed;
         }
     }
   else
@@ -1234,6 +1292,9 @@ log_writer_write_message(LogWriter *self, LogMessage *msg, LogPathOptions *path_
 
       log_writer_update_message_stats(self, msg, msg_len);
       stats_byte_counter_add(&self->metrics.written_bytes, msg_len);
+
+      if (posted)
+        log_writer_count_posted(self, msg_len);
       log_msg_unref(msg);
       msg_set_context(NULL);
 
@@ -1284,7 +1345,8 @@ log_writer_flush(LogWriter *self, LogWriterFlushMode flush_mode)
    * infinite loop, since the reader will cease to produce new messages when
    * main_loop_io_worker_job_quit() is set. */
 
-  while ((!main_loop_worker_job_quit() || flush_mode == LW_FLUSH_FORCE) && !write_error)
+  while ((!main_loop_worker_job_quit() || flush_mode == LW_FLUSH_FORCE) && !write_error &&
+         !g_atomic_int_get(&self->draining))
     {
       LogPathOptions path_options = LOG_PATH_OPTIONS_INIT;
       LogMessage *msg = log_writer_queue_pop_message(self, &path_options, flush_mode == LW_FLUSH_FORCE);
@@ -1384,6 +1446,10 @@ log_writer_init_watches(LogWriter *self)
   IV_TIMER_INIT(&self->idle_timer);
   self->idle_timer.cookie = self;
   self->idle_timer.handler = log_writer_idle_timeout;
+
+  IV_TIMER_INIT(&self->drain_timer);
+  self->drain_timer.cookie = self;
+  self->drain_timer.handler = log_writer_drain_timeout;
 
   IV_EVENT_INIT(&self->queue_filled);
   self->queue_filled.cookie = self;
@@ -1559,6 +1625,10 @@ log_writer_deinit(LogPipe *s)
 
   main_loop_assert_main_thread();
 
+  /* a drain in progress is abandoned, the proto may be kept alive across the
+   * reload, and the new configuration starts a new one if it wants to */
+  log_writer_reset_drain(self);
+
   log_queue_reset_parallel_push(self->queue);
   log_writer_forced_flush(self);
   /* FIXME: by the time we arrive here, it must be guaranteed that no
@@ -1629,12 +1699,124 @@ log_writer_opened(LogWriter *self)
   return self->proto != NULL;
 }
 
+/* a new proto starts afresh, a kept alive one keeps its unacknowledged messages */
+static void
+log_writer_reset_drain(LogWriter *self)
+{
+  if (iv_timer_registered(&self->drain_timer))
+    iv_timer_unregister(&self->drain_timer);
+  self->drain_timed_out = FALSE;
+  g_atomic_int_set(&self->draining, FALSE);
+  self->bytes_since_reopen = 0;
+}
+
+static void
+log_writer_start_drain_timer(LogWriter *self)
+{
+  if (iv_timer_registered(&self->drain_timer) || self->drain_timed_out)
+    return;
+
+  iv_validate_now();
+  self->drain_timer.expires = iv_now;
+  timespec_add_msec(&self->drain_timer.expires, self->drain_timeout_msec);
+  iv_timer_register(&self->drain_timer);
+}
+
+/* everything handed to the proto was written and acknowledged, or we gave up waiting */
+static gboolean
+log_writer_is_drained(LogWriter *self)
+{
+  GIOCondition cond = 0, idle_cond = 0;
+  gint timeout = -1;
+
+  if (!g_atomic_int_get(&self->draining) || !self->proto)
+    return FALSE;
+
+  if (self->drain_timed_out)
+    return TRUE;
+
+  return self->unacked == 0 && !log_proto_client_poll_prepare(self->proto, &cond, &idle_cond, &timeout);
+}
+
+static void
+log_writer_drain_timeout(void *cookie)
+{
+  LogWriter *self = (LogWriter *) cookie;
+
+  self->drain_timed_out = TRUE;
+
+  /* a running I/O job reports it from log_writer_work_finished() */
+  if (self->io_job.working || !self->proto)
+    return;
+
+  log_writer_stop_watches(self);
+  log_pipe_notify(self->control, NC_DRAINED, self);
+}
+
+/*
+ * Stop handing new messages to the current proto, and let it finish what
+ * it has: flush its buffer and wait for the acknowledgement of the
+ * messages it consumed.  Once that is done, the writer stops polling and
+ * notifies its control pipe with NC_DRAINED, which is expected to close
+ * or replace the proto with log_writer_reopen().  Messages queued in the
+ * meantime stay in the queue for the next proto.
+ *
+ * Runs in the main thread.
+ */
+void
+log_writer_drain(LogWriter *self)
+{
+  main_loop_assert_main_thread();
+
+  g_atomic_int_set(&self->draining, TRUE);
+  log_writer_start_drain_timer(self);
+
+  /* an I/O job, if running, checks the state when it finishes, otherwise
+   * start one to flush the proto and to report back from
+   * log_writer_work_finished() */
+  if (self->watches_running)
+    {
+      log_writer_stop_watches(self);
+      iv_task_register(&self->immed_io_task);
+    }
+}
+
+gboolean
+log_writer_is_draining(LogWriter *self)
+{
+  return g_atomic_int_get(&self->draining);
+}
+
+/* drain automatically, after this many bytes were written to a proto, 0 disables it */
+void
+log_writer_set_drain_volume(LogWriter *self, gsize drain_volume)
+{
+  self->drain_volume = drain_volume;
+}
+
+void
+log_writer_set_drain_timeout(LogWriter *self, gint drain_timeout_msec)
+{
+  self->drain_timeout_msec = drain_timeout_msec;
+}
+
+/* the number of messages the proto consumed but did not acknowledge yet */
+gint
+log_writer_get_unacked_count(LogWriter *self)
+{
+  return self->unacked;
+}
+
 
 static void
 log_writer_free_proto(LogWriter *self)
 {
   if (self->proto)
-    log_proto_client_free(self->proto);
+    {
+      log_proto_client_free(self->proto);
+      /* whatever it did not acknowledge was rewound or is lost with it */
+      self->unacked = 0;
+    }
 
   self->proto = NULL;
 }
@@ -1722,6 +1904,7 @@ log_writer_reopen_deferred(gpointer s)
 
   log_writer_stop_watches(self);
   log_writer_free_proto(self);
+  log_writer_reset_drain(self);
   log_writer_set_proto(self, proto);
 
   if (proto)
@@ -1858,6 +2041,7 @@ log_writer_new(guint32 flags, GlobalConfig *cfg)
   self->flags = flags;
   self->line_buffer = g_string_sized_new(128);
   self->pollable_state = -1;
+  self->drain_timeout_msec = 10000;
   init_sequence_number(&self->seq_num);
 
   log_writer_init_watches(self);
