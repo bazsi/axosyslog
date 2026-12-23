@@ -271,7 +271,8 @@ filterx_eval_dump_errors_since(const gchar *message, gint first)
     }
 
   FilterXEvalContext *context = filterx_eval_get_context();
-  if (context)
+  /* a nested filterx_eval_dump_errors() may have cleared more than we would */
+  if (context && context->error_count > first)
     _clear_errors_since(context, first);
 }
 

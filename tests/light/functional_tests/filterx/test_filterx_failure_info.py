@@ -163,6 +163,21 @@ def test_isset_keeps_the_errors_of_earlier_arguments(syslog_ng, config):
     assert errors[0] == 'No such variable: "nonexisting"'
 
 
+@pytest.mark.parametrize(
+    "argument", [
+        'isset(d[other ?? "k"]) ? "a" : "b"',
+        'regexp_subst(other ?? "abc", "b", "x")',
+    ], ids=[
+        "isset",
+        "regexp_subst",
+    ],
+)
+def test_nested_null_coalesce_does_not_leave_an_empty_error(syslog_ng, config, argument):
+    errors = _get_errors_of_failing_block(syslog_ng, config, 'd = {"k": 1}; m = glob_match(nonexisting, ' + argument + ');')
+    assert errors[-1] == "Failed to assign value: Failed to evaluate right hand side"
+    assert all(errors)
+
+
 def test_plus_assign_fails_when_the_result_cannot_be_stored(syslog_ng, config):
     errors = _get_errors_of_failing_block(syslog_ng, config, '$PRIORITY += "x";')
     assert len(errors) == 1
